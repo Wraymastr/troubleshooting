@@ -1,0 +1,1422 @@
+#requires -Version 5.1
+
+<#
+.SYNOPSIS
+    Diagnoses and repairs common Windows Update failures.
+
+.DESCRIPTION
+    Windows Update Repair is a conservative troubleshooting tool for Windows 10
+    and Windows 11. It audits the configured update source, update-related
+    services, policy, proxy state, connectivity, recent Windows Update events,
+    component-store health and pending reboot state before making changes.
+
+    Repair operations preserve Windows Update policy, rename caches instead of
+    deleting them, never reset a proxy without a separate confirmation, and do
+    not restart Windows unless explicitly requested.
+
+.PARAMETER Mode
+    Menu, Audit, Scan, Repair, DeepRepair, Install, ExportLogs or ResetProxy.
+
+.PARAMETER IncludeMicrosoftUpdate
+    Register and scan the Microsoft Update service so products such as Office
+    can be included. This is ignored when the configured policy forces WSUS.
+
+.PARAMETER AcceptAll
+    Skip the final update-installation confirmation. This does not enable an
+    automatic restart.
+
+.PARAMETER AutoReboot
+    Restart Windows when an installation or deep repair reports that a restart
+    is required. Without this switch, the tool only reports the requirement.
+
+.PARAMETER LogDirectory
+    Directory used for text logs, JSON audit reports and diagnostic bundles.
+
+.EXAMPLE
+    .\WindowsUpdateRepair.ps1
+
+.EXAMPLE
+    .\WindowsUpdateRepair.ps1 -Mode Audit
+
+.EXAMPLE
+    .\WindowsUpdateRepair.ps1 -Mode Install -IncludeMicrosoftUpdate
+
+.NOTES
+    Version: 1.0.0
+    Author:  Wraynet
+
+    Uses supported Windows components including DISM, SFC, Windows event logs
+    and the Windows Update Agent COM API. No third-party PowerShell module is
+    required.
+#>
+
+[CmdletBinding()]
+param(
+    [ValidateSet('Menu', 'Audit', 'Scan', 'Repair', 'DeepRepair', 'Install', 'ExportLogs', 'ResetProxy')]
+    [string]$Mode = 'Menu',
+
+    [switch]$IncludeMicrosoftUpdate,
+
+    [switch]$AcceptAll,
+
+    [switch]$AutoReboot,
+
+    [ValidateRange(1, 90)]
+    [int]$EventLookbackDays = 14,
+
+    [string]$LogDirectory
+)
+
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+
+$script:ToolName = 'Windows Update Repair'
+$script:ToolVersion = '1.0.0'
+$script:SessionStamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$script:Findings = @()
+$script:CacheBackups = @()
+$script:LogPath = $null
+$script:ReportPath = $null
+$script:LastAudit = $null
+
+$script:ErrorGuidance = @{
+    '0X80070002' = @{ Category = 'Cache or file state'; Advice = 'Required update files are missing. Reset the update cache, then scan again.' }
+    '0X80070003' = @{ Category = 'Cache or file state'; Advice = 'A required update path could not be found. Reset the update cache and check the component store.' }
+    '0X80070005' = @{ Category = 'Permissions'; Advice = 'Access was denied. Run elevated and check security software or damaged service permissions.' }
+    '0X8007000D' = @{ Category = 'Corrupt data'; Advice = 'Update data is invalid or corrupt. Reset the cache and run DISM followed by SFC.' }
+    '0X80070020' = @{ Category = 'File in use'; Advice = 'Another process has locked an update file. Restart Windows, then retry before deeper repair.' }
+    '0X80070070' = @{ Category = 'Disk space'; Advice = 'There is insufficient free disk space. Free space before attempting repair or installation.' }
+    '0X80070422' = @{ Category = 'Disabled service'; Advice = 'A required Windows service is disabled. Review the service audit and the policy or utility that disabled it.' }
+    '0X80070424' = @{ Category = 'Missing service'; Advice = 'A required Windows service is not installed. Cache resets will not restore a deleted service; use DISM/SFC or an in-place repair.' }
+    '0X80070643' = @{ Category = 'Installer failure'; Advice = 'An update installer failed. Inspect the affected KB, CBS log and MSI state rather than repeatedly rescanning.' }
+    '0X80072EE2' = @{ Category = 'Connectivity'; Advice = 'The update request timed out. Check DNS, firewall, proxy and update-source reachability.' }
+    '0X80072EFD' = @{ Category = 'Connectivity'; Advice = 'Windows could not connect to the update service. Check proxy, TLS, DNS and firewall access.' }
+    '0X80072F8F' = @{ Category = 'TLS or clock'; Advice = 'A secure connection failed. Check the system clock, certificates, TLS inspection and proxy.' }
+    '0X8024000B' = @{ Category = 'Cancelled operation'; Advice = 'The update operation was cancelled. Restart Windows and perform a new scan.' }
+    '0X8024001E' = @{ Category = 'Update service'; Advice = 'Windows Update reported that a required service stopped during the operation.' }
+    '0X80240022' = @{ Category = 'Update failure'; Advice = 'All selected updates failed. Inspect the individual update history and component-store state.' }
+    '0X80240025' = @{ Category = 'Policy'; Advice = 'Windows Update access is disabled by policy. Review the effective Windows Update policy.' }
+    '0X8024401C' = @{ Category = 'Connectivity'; Advice = 'The update server request timed out. Check the WSUS or Microsoft Update connection.' }
+    '0X80244010' = @{ Category = 'WSUS or server metadata'; Advice = 'The scan exceeded the allowed server round trips. Reset the client cache and inspect WSUS synchronization or metadata health.' }
+    '0X80244011' = @{ Category = 'WSUS policy'; Advice = 'Windows is configured for WSUS but the WUServer policy value is missing.' }
+    '0X80244015' = @{ Category = 'Stale server cache'; Advice = 'The update server changed or the client cookie is invalid. Rebuilding SoftwareDistribution commonly resolves this.' }
+    '0X80244017' = @{ Category = 'Authentication'; Advice = 'The update source returned HTTP 401. Check WSUS IIS authentication and the WinHTTP proxy.' }
+    '0X80244018' = @{ Category = 'Access denied by server'; Advice = 'The update source returned HTTP 403. Check WSUS, proxy and firewall access.' }
+    '0X80244021' = @{ Category = 'Proxy or gateway'; Advice = 'The update request received HTTP 502 from a proxy or gateway.' }
+    '0X80244022' = @{ Category = 'Update source unavailable'; Advice = 'The update source returned HTTP 503. Check WSUS health or retry Microsoft Update later.' }
+    '0X80244023' = @{ Category = 'Gateway timeout'; Advice = 'The update source returned HTTP 504. Check the proxy, firewall or WSUS path.' }
+    '0X8024402C' = @{ Category = 'Proxy or DNS'; Advice = 'A proxy or name-resolution problem prevented Windows Update from reaching its source.' }
+    '0X8024402F' = @{ Category = 'Connectivity'; Advice = 'Communication with the update service failed. Check filtering, proxy and transient service issues.' }
+    '0X80240030' = @{ Category = 'Proxy configuration'; Advice = 'The proxy format or proxy bypass list is invalid. Inspect WinHTTP and user proxy configuration.' }
+    '0X80240438' = @{ Category = 'Update endpoint access'; Advice = 'Windows Update could not use the required endpoint. Check policy, WSUS, proxy, firewall and TLS inspection.' }
+    '0X8024A105' = @{ Category = 'Automatic Update Agent'; Advice = 'The Automatic Updates client encountered an internal error. Restart, rebuild the update cache and retry.' }
+    '0X8024500C' = @{ Category = 'Policy or redirection'; Advice = 'Update redirection is blocked by policy. Check WSUS and Microsoft Update source policies.' }
+    '0X800F081F' = @{ Category = 'Component store'; Advice = 'DISM could not find repair source files. A matching ISO repair source or repair install may be required.' }
+    '0X800F0831' = @{ Category = 'Component store'; Advice = 'A required servicing manifest is missing. Run DISM and SFC; use a matching source if DISM cannot repair it.' }
+    '0X800F0922' = @{ Category = 'Servicing or connectivity'; Advice = 'The update could not complete. Check Microsoft connectivity and the system/recovery partition.' }
+    '0X800F0988' = @{ Category = 'Component store'; Advice = 'The cumulative-update delta or component state is invalid. Run the deep repair sequence.' }
+    '0X80073701' = @{ Category = 'Component store'; Advice = 'A referenced Windows assembly is missing. Run DISM RestoreHealth followed by SFC.' }
+    '0X80073712' = @{ Category = 'Component store'; Advice = 'The Windows component store is corrupt. Run DISM RestoreHealth followed by SFC.' }
+}
+
+function Initialize-Logging {
+    if ([string]::IsNullOrWhiteSpace($script:LogPath)) {
+        if ([string]::IsNullOrWhiteSpace($LogDirectory)) {
+            $documents = [Environment]::GetFolderPath('MyDocuments')
+            if ([string]::IsNullOrWhiteSpace($documents)) {
+                $documents = Join-Path $env:ProgramData 'Wraynet'
+            }
+            $script:LogDirectory = Join-Path $documents 'WindowsUpdateRepairLogs'
+        }
+        else {
+            $script:LogDirectory = [Environment]::ExpandEnvironmentVariables($LogDirectory)
+        }
+
+        if (-not (Test-Path -LiteralPath $script:LogDirectory)) {
+            New-Item -Path $script:LogDirectory -ItemType Directory -Force | Out-Null
+        }
+
+        $safeComputerName = $env:COMPUTERNAME -replace '[^A-Za-z0-9._-]', '_'
+        $script:LogPath = Join-Path $script:LogDirectory "WindowsUpdateRepair-$safeComputerName-$($script:SessionStamp).log"
+        $script:ReportPath = Join-Path $script:LogDirectory "WindowsUpdateAudit-$safeComputerName-$($script:SessionStamp).json"
+        New-Item -Path $script:LogPath -ItemType File -Force | Out-Null
+    }
+}
+
+function Write-Log {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Message,
+
+        [ValidateSet('INFO', 'SUCCESS', 'WARN', 'ERROR', 'DETAIL')]
+        [string]$Level = 'INFO',
+
+        [switch]$NoConsole
+    )
+
+    Initialize-Logging
+    $line = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+    Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8
+
+    if (-not $NoConsole) {
+        $colour = 'Gray'
+        switch ($Level) {
+            'SUCCESS' { $colour = 'Green' }
+            'WARN'    { $colour = 'Yellow' }
+            'ERROR'   { $colour = 'Red' }
+            'DETAIL'  { $colour = 'DarkGray' }
+        }
+        Write-Host $Message -ForegroundColor $colour
+    }
+}
+
+function Write-Section {
+    param([Parameter(Mandatory = $true)][string]$Title)
+
+    $bar = '=' * 72
+    Write-Host ''
+    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Host $Title -ForegroundColor Cyan
+    Write-Host $bar -ForegroundColor DarkCyan
+    Write-Log -Message "SECTION: $Title" -Level DETAIL -NoConsole
+}
+
+function Add-Finding {
+    param(
+        [ValidateSet('Information', 'Warning', 'Error')]
+        [string]$Severity,
+        [string]$Area,
+        [string]$Message,
+        [string]$Recommendation = ''
+    )
+
+    $script:Findings += [pscustomobject]@{
+        Severity       = $Severity
+        Area           = $Area
+        Message        = $Message
+        Recommendation = $Recommendation
+    }
+}
+
+function Test-IsAdministrator {
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Ensure-Administrator {
+    if (Test-IsAdministrator) {
+        return $true
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($PSCommandPath)) {
+        Write-Host 'Administrator rights are required for this operation.' -ForegroundColor Yellow
+        $answer = Read-Host 'Open a new elevated PowerShell window now? [Y/N]'
+        if ($answer -match '^(?i:y(?:es)?)$') {
+            $arguments = @(
+                '-NoProfile'
+                '-ExecutionPolicy'
+                'Bypass'
+                '-File'
+                ('"{0}"' -f $PSCommandPath)
+                '-Mode'
+                $Mode
+            )
+            if ($IncludeMicrosoftUpdate) { $arguments += '-IncludeMicrosoftUpdate' }
+            if ($AcceptAll) { $arguments += '-AcceptAll' }
+            if ($AutoReboot) { $arguments += '-AutoReboot' }
+            if (-not [string]::IsNullOrWhiteSpace($LogDirectory)) {
+                $arguments += '-LogDirectory'
+                $arguments += ('"{0}"' -f $LogDirectory)
+            }
+            Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $arguments | Out-Null
+            return $false
+        }
+    }
+
+    throw 'Run this operation from an elevated Windows PowerShell session.'
+}
+
+function Confirm-Action {
+    param(
+        [Parameter(Mandatory = $true)][string]$Prompt,
+        [string]$RequiredText = 'YES'
+    )
+
+    $response = Read-Host "$Prompt Type $RequiredText to continue"
+    return $response.Trim().Equals($RequiredText, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function ConvertTo-HexErrorCode {
+    param($Value)
+
+    if ($null -eq $Value) {
+        return $null
+    }
+
+    $text = [string]$Value
+    if ($text -match '^(?i)0x[0-9a-f]{8}$') {
+        return $text.ToUpperInvariant()
+    }
+
+    try {
+        $number = [int64]$Value
+        if ($number -lt 0) {
+            $number = 4294967296L + $number
+        }
+        return ('0x{0:X8}' -f $number).ToUpperInvariant()
+    }
+    catch {
+        return $text
+    }
+}
+
+function Get-ErrorGuidance {
+    param([string]$Code)
+
+    if ([string]::IsNullOrWhiteSpace($Code)) {
+        return $null
+    }
+
+    $key = $Code.ToUpperInvariant()
+    if ($script:ErrorGuidance.ContainsKey($key)) {
+        return [pscustomobject]$script:ErrorGuidance[$key]
+    }
+    return $null
+}
+
+function Write-ErrorGuidance {
+    param([string]$Code)
+
+    $guidance = Get-ErrorGuidance -Code $Code
+    if ($null -ne $guidance) {
+        Write-Log -Message "$Code category: $($guidance.Category)" -Level WARN
+        Write-Log -Message $guidance.Advice -Level WARN
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($Code)) {
+        Write-Log -Message "No built-in explanation is available for $Code. It has been retained in the diagnostic report." -Level WARN
+    }
+}
+
+function Get-RegistryValueSet {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return [pscustomobject]@{
+            Path   = $Path
+            Exists = $false
+            Values = [ordered]@{}
+        }
+    }
+
+    $values = [ordered]@{}
+    $item = Get-ItemProperty -LiteralPath $Path -ErrorAction Stop
+    foreach ($property in $item.PSObject.Properties) {
+        if ($property.Name -notmatch '^PS(Path|ParentPath|ChildName|Drive|Provider)$') {
+            $values[$property.Name] = $property.Value
+        }
+    }
+
+    return [pscustomobject]@{
+        Path   = $Path
+        Exists = $true
+        Values = $values
+    }
+}
+
+function Get-OptionalPropertyValue {
+    param(
+        [Parameter(Mandatory = $true)]$InputObject,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+
+    $property = $InputObject.PSObject.Properties[$Name]
+    if ($null -eq $property) {
+        return $null
+    }
+    return $property.Value
+}
+
+function Get-PendingRebootState {
+    $reasons = @()
+
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') {
+        $reasons += 'Component Based Servicing'
+    }
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') {
+        $reasons += 'Windows Update'
+    }
+
+    try {
+        $pendingRename = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction Stop).PendingFileRenameOperations
+        if ($null -ne $pendingRename) {
+            $reasons += 'Pending file rename operations'
+        }
+    }
+    catch {
+        # The value normally does not exist when no rename is pending.
+    }
+
+    return [pscustomobject]@{
+        Pending = ($reasons.Count -gt 0)
+        Reasons = $reasons
+    }
+}
+
+function Get-ServiceAudit {
+    $serviceNames = @('wuauserv', 'bits', 'cryptsvc', 'UsoSvc', 'WaaSMedicSvc', 'DoSvc', 'TrustedInstaller')
+    $results = @()
+
+    foreach ($name in $serviceNames) {
+        try {
+            $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='$name'" -ErrorAction Stop
+            if ($null -eq $service) {
+                throw "Service $name was not found."
+            }
+            $results += [pscustomobject]@{
+                Name      = $name
+                State     = $service.State
+                StartMode = $service.StartMode
+                StartName = $service.StartName
+                PathName  = $service.PathName
+            }
+
+            if ($service.StartMode -eq 'Disabled' -and $name -in @('wuauserv', 'bits', 'cryptsvc', 'UsoSvc')) {
+                Add-Finding -Severity Error -Area 'Services' -Message "$name is disabled." -Recommendation 'Determine whether policy or a previous optimization tool disabled this service before changing it.'
+            }
+        }
+        catch {
+            $results += [pscustomobject]@{
+                Name      = $name
+                State     = 'Not found'
+                StartMode = $null
+                StartName = $null
+                PathName  = $null
+            }
+            Add-Finding -Severity Warning -Area 'Services' -Message "Could not inspect $name." -Recommendation $_.Exception.Message
+        }
+    }
+
+    return $results
+}
+
+function Get-UpdatePolicyAudit {
+    $windowsUpdatePath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate'
+    $automaticUpdatePath = Join-Path $windowsUpdatePath 'AU'
+    $wuPolicy = Get-RegistryValueSet -Path $windowsUpdatePath
+    $auPolicy = Get-RegistryValueSet -Path $automaticUpdatePath
+
+    $useWUServer = $null
+    $wuServer = $null
+    $statusServer = $null
+    $doNotConnect = $null
+    $disableAccess = $null
+
+    if ($auPolicy.Exists -and $auPolicy.Values.Contains('UseWUServer')) {
+        $useWUServer = $auPolicy.Values['UseWUServer']
+    }
+    if ($wuPolicy.Exists) {
+        if ($wuPolicy.Values.Contains('WUServer')) { $wuServer = [string]$wuPolicy.Values['WUServer'] }
+        if ($wuPolicy.Values.Contains('WUStatusServer')) { $statusServer = [string]$wuPolicy.Values['WUStatusServer'] }
+        if ($wuPolicy.Values.Contains('DoNotConnectToWindowsUpdateInternetLocations')) { $doNotConnect = $wuPolicy.Values['DoNotConnectToWindowsUpdateInternetLocations'] }
+        if ($wuPolicy.Values.Contains('DisableWindowsUpdateAccess')) { $disableAccess = $wuPolicy.Values['DisableWindowsUpdateAccess'] }
+    }
+
+    $source = 'Microsoft Windows Update or policy-driven source'
+    if ($useWUServer -eq 1) {
+        $source = 'WSUS'
+        if ([string]::IsNullOrWhiteSpace($wuServer)) {
+            Add-Finding -Severity Error -Area 'Policy' -Message 'UseWUServer is enabled but WUServer is empty.' -Recommendation 'Correct the effective Windows Update policy; cache and service resets will not fix this.'
+        }
+        else {
+            Add-Finding -Severity Information -Area 'Policy' -Message "This device is configured to scan against WSUS: $wuServer" -Recommendation 'Confirm that the WSUS server is still valid and reachable for this site.'
+        }
+    }
+    if ($doNotConnect -eq 1) {
+        Add-Finding -Severity Warning -Area 'Policy' -Message 'Direct connections to Microsoft Update internet locations are disabled by policy.' -Recommendation 'The device must be able to use its configured managed update source.'
+    }
+    if ($disableAccess -eq 1) {
+        Add-Finding -Severity Warning -Area 'Policy' -Message 'User access to Windows Update features is disabled by policy.' -Recommendation 'Confirm that update installation is expected to be managed centrally.'
+    }
+
+    return [pscustomobject]@{
+        Source                           = $source
+        UseWUServer                     = $useWUServer
+        WUServer                        = $wuServer
+        WUStatusServer                  = $statusServer
+        DoNotConnectToInternetLocations = $doNotConnect
+        DisableWindowsUpdateAccess      = $disableAccess
+        WindowsUpdatePolicy             = $wuPolicy
+        AutomaticUpdatePolicy           = $auPolicy
+    }
+}
+
+function Get-ProxyAudit {
+    $winHttpOutput = @()
+    try {
+        $winHttpOutput = @(& netsh.exe winhttp show proxy 2>&1)
+    }
+    catch {
+        $winHttpOutput = @($_.Exception.Message)
+    }
+
+    $userProxy = [ordered]@{}
+    try {
+        $internetSettings = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction Stop
+        $userProxy['ProxyEnable'] = Get-OptionalPropertyValue -InputObject $internetSettings -Name 'ProxyEnable'
+        $userProxy['ProxyServer'] = Get-OptionalPropertyValue -InputObject $internetSettings -Name 'ProxyServer'
+        $userProxy['AutoConfigURL'] = Get-OptionalPropertyValue -InputObject $internetSettings -Name 'AutoConfigURL'
+    }
+    catch {
+        $userProxy['ReadError'] = $_.Exception.Message
+    }
+
+    return [pscustomobject]@{
+        WinHttp  = ($winHttpOutput -join [Environment]::NewLine).Trim()
+        UserProxy = $userProxy
+    }
+}
+
+function Test-WebEndpoint {
+    param([Parameter(Mandatory = $true)][string]$Url)
+
+    $uri = [Uri]$Url
+    $addresses = @()
+    try {
+        $addresses = @([Net.Dns]::GetHostAddresses($uri.Host) | ForEach-Object { $_.IPAddressToString } | Select-Object -Unique)
+    }
+    catch {
+        return [pscustomobject]@{
+            Url       = $Url
+            Host      = $uri.Host
+            Dns       = $false
+            Addresses = @()
+            Https     = $false
+            Status    = $null
+            Error     = "DNS lookup failed: $($_.Exception.Message)"
+        }
+    }
+
+    $response = $null
+    try {
+        $request = [Net.HttpWebRequest]::Create($uri)
+        $request.Method = 'HEAD'
+        $request.Timeout = 10000
+        $request.ReadWriteTimeout = 10000
+        $request.AllowAutoRedirect = $false
+        $request.UserAgent = "$($script:ToolName)/$($script:ToolVersion)"
+        $response = $request.GetResponse()
+        $status = [int]$response.StatusCode
+        return [pscustomobject]@{
+            Url       = $Url
+            Host      = $uri.Host
+            Dns       = $true
+            Addresses = $addresses
+            Https     = $true
+            Status    = $status
+            Error     = $null
+        }
+    }
+    catch [Net.WebException] {
+        if ($null -ne $_.Exception.Response) {
+            $status = [int]$_.Exception.Response.StatusCode
+            return [pscustomobject]@{
+                Url       = $Url
+                Host      = $uri.Host
+                Dns       = $true
+                Addresses = $addresses
+                Https     = $true
+                Status    = $status
+                Error     = 'The server returned an HTTP response, so DNS and TLS connectivity succeeded.'
+            }
+        }
+
+        return [pscustomobject]@{
+            Url       = $Url
+            Host      = $uri.Host
+            Dns       = $true
+            Addresses = $addresses
+            Https     = $false
+            Status    = $null
+            Error     = $_.Exception.Message
+        }
+    }
+    catch {
+        return [pscustomobject]@{
+            Url       = $Url
+            Host      = $uri.Host
+            Dns       = $true
+            Addresses = $addresses
+            Https     = $false
+            Status    = $null
+            Error     = $_.Exception.Message
+        }
+    }
+    finally {
+        if ($null -ne $response) {
+            $response.Close()
+        }
+    }
+}
+
+function Get-ConnectivityAudit {
+    param([object]$Policy)
+
+    $microsoftTargets = @(
+        'https://sls.update.microsoft.com/'
+        'https://fe2.update.microsoft.com/'
+        'https://download.windowsupdate.com/'
+    )
+    $targets = $microsoftTargets
+
+    if ($null -ne $Policy -and -not [string]::IsNullOrWhiteSpace($Policy.WUServer)) {
+        if ($Policy.DoNotConnectToInternetLocations -eq 1) {
+            # Direct Microsoft Update connectivity is intentionally blocked in
+            # this configuration, so testing it would create false warnings.
+            $targets = @($Policy.WUServer)
+        }
+        else {
+            $targets = @($Policy.WUServer) + $microsoftTargets
+        }
+    }
+
+    $results = @()
+    foreach ($target in ($targets | Select-Object -Unique)) {
+        try {
+            $result = Test-WebEndpoint -Url $target
+            $results += $result
+            if (-not $result.Dns -or -not $result.Https) {
+                Add-Finding -Severity Warning -Area 'Connectivity' -Message "Could not establish web connectivity to $target" -Recommendation $result.Error
+            }
+        }
+        catch {
+            $results += [pscustomobject]@{
+                Url       = $target
+                Host      = $null
+                Dns       = $false
+                Addresses = @()
+                Https     = $false
+                Status    = $null
+                Error     = $_.Exception.Message
+            }
+            Add-Finding -Severity Warning -Area 'Connectivity' -Message "Could not test $target" -Recommendation $_.Exception.Message
+        }
+    }
+
+    return $results
+}
+
+function Get-RecentUpdateEvents {
+    param([int]$Days = 14)
+
+    $events = @()
+    try {
+        $startTime = (Get-Date).AddDays(-$Days)
+        $rawEvents = @(Get-WinEvent -FilterHashtable @{
+            LogName   = 'Microsoft-Windows-WindowsUpdateClient/Operational'
+            StartTime = $startTime
+            Level     = @(2, 3)
+        } -MaxEvents 60 -ErrorAction Stop)
+
+        foreach ($event in $rawEvents) {
+            $message = [string]$event.Message
+            $codes = @([regex]::Matches($message, '(?i)0x[0-9a-f]{8}') | ForEach-Object { $_.Value.ToUpperInvariant() } | Select-Object -Unique)
+            $summary = ($message -replace '\s+', ' ').Trim()
+            if ($summary.Length -gt 300) {
+                $summary = $summary.Substring(0, 300) + '...'
+            }
+
+            foreach ($code in $codes) {
+                $guidance = Get-ErrorGuidance -Code $code
+                if ($null -ne $guidance) {
+                    Add-Finding -Severity Warning -Area 'Windows Update event log' -Message "$code - $($guidance.Category)" -Recommendation $guidance.Advice
+                }
+            }
+
+            $events += [pscustomobject]@{
+                TimeCreated = $event.TimeCreated
+                Id          = $event.Id
+                Level       = $event.LevelDisplayName
+                ErrorCodes  = $codes
+                Message     = $summary
+            }
+        }
+    }
+    catch {
+        if ($_.Exception.Message -notmatch '(?i)no events were found') {
+            Add-Finding -Severity Warning -Area 'Event log' -Message 'Could not read the Windows Update operational log.' -Recommendation $_.Exception.Message
+        }
+    }
+
+    return $events
+}
+
+function Get-UpdateHistoryAudit {
+    param([int]$MaximumEntries = 25)
+
+    $history = @()
+    try {
+        $session = New-Object -ComObject 'Microsoft.Update.Session'
+        $session.ClientApplicationID = "$($script:ToolName) $($script:ToolVersion)"
+        $searcher = $session.CreateUpdateSearcher()
+        $count = [Math]::Min($searcher.GetTotalHistoryCount(), $MaximumEntries)
+        if ($count -le 0) {
+            return @()
+        }
+
+        $entries = $searcher.QueryHistory(0, $count)
+        for ($index = 0; $index -lt $entries.Count; $index++) {
+            $entry = $entries.Item($index)
+            $resultName = switch ([int]$entry.ResultCode) {
+                0 { 'Not started' }
+                1 { 'In progress' }
+                2 { 'Succeeded' }
+                3 { 'Succeeded with errors' }
+                4 { 'Failed' }
+                5 { 'Aborted' }
+                default { "Unknown ($($entry.ResultCode))" }
+            }
+            $operationName = switch ([int]$entry.Operation) {
+                1 { 'Installation' }
+                2 { 'Uninstallation' }
+                default { "Operation $($entry.Operation)" }
+            }
+            $code = ConvertTo-HexErrorCode -Value $entry.HResult
+
+            $history += [pscustomobject]@{
+                Date       = $entry.Date
+                Title      = $entry.Title
+                Operation  = $operationName
+                Result     = $resultName
+                HResult    = $code
+                Description = $entry.Description
+            }
+        }
+    }
+    catch {
+        Add-Finding -Severity Warning -Area 'Update history' -Message 'The Windows Update Agent history could not be queried.' -Recommendation $_.Exception.Message
+    }
+
+    return $history
+}
+
+function Get-MicrosoftUpdateService {
+    param([switch]$Register)
+
+    $microsoftUpdateId = '7971f918-a847-4430-9279-4a52d1efe18d'
+    $serviceManager = New-Object -ComObject 'Microsoft.Update.ServiceManager'
+    $serviceManager.ClientApplicationID = "$($script:ToolName) $($script:ToolVersion)"
+
+    $registeredServices = $serviceManager.Services
+    for ($index = 0; $index -lt $registeredServices.Count; $index++) {
+        $service = $registeredServices.Item($index)
+        if ([string]$service.ServiceID -eq $microsoftUpdateId) {
+            return $service
+        }
+    }
+
+    if ($Register) {
+        Write-Log -Message 'Registering the Microsoft Update service for this device...' -Level INFO
+        $registration = $serviceManager.AddService2($microsoftUpdateId, 7, '')
+        if ($null -ne $registration -and $registration.PSObject.Properties.Name -contains 'Service') {
+            return $registration.Service
+        }
+        return $registration
+    }
+
+    return $null
+}
+
+function Invoke-UpdateScan {
+    param(
+        [switch]$UseMicrosoftUpdate,
+        [switch]$Quiet
+    )
+
+    if (-not $Quiet) {
+        Write-Section 'Windows Update scan'
+    }
+    Write-Log -Message 'Starting an online Windows Update Agent scan. This can take several minutes.' -Level INFO
+
+    try {
+        $session = New-Object -ComObject 'Microsoft.Update.Session'
+        $session.ClientApplicationID = "$($script:ToolName) $($script:ToolVersion)"
+        $searcher = $session.CreateUpdateSearcher()
+        $searcher.Online = $true
+
+        $sourceName = 'Configured update source'
+        if ($UseMicrosoftUpdate) {
+            $policy = Get-UpdatePolicyAudit
+            if ($policy.UseWUServer -eq 1 -and $policy.DoNotConnectToInternetLocations -eq 1) {
+                Write-Log -Message 'Microsoft Update was requested, but effective policy forces WSUS and blocks internet update locations. The configured source will be used.' -Level WARN
+            }
+            else {
+                $service = Get-MicrosoftUpdateService -Register
+                if ($null -ne $service) {
+                    $searcher.ServerSelection = 3
+                    $searcher.ServiceID = [string]$service.ServiceID
+                    $sourceName = 'Microsoft Update'
+                }
+            }
+        }
+
+        $searchResult = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
+        $summaries = @()
+        $comUpdates = @()
+
+        for ($index = 0; $index -lt $searchResult.Updates.Count; $index++) {
+            $update = $searchResult.Updates.Item($index)
+            $kb = @($update.KBArticleIDs) -join ', '
+            $sizeMb = [Math]::Round(([double]$update.MaxDownloadSize / 1048576), 1)
+            $summaries += [pscustomobject]@{
+                Index          = $index + 1
+                Title          = $update.Title
+                KB             = $kb
+                SizeMB         = $sizeMb
+                Downloaded     = [bool]$update.IsDownloaded
+                RebootRequired = [bool]$update.RebootRequired
+            }
+            $comUpdates += $update
+        }
+
+        Write-Log -Message "Update scan completed successfully against $sourceName. Available software updates: $($summaries.Count)." -Level SUCCESS
+        foreach ($updateSummary in $summaries) {
+            $kbText = ''
+            if (-not [string]::IsNullOrWhiteSpace($updateSummary.KB)) {
+                $kbText = " [$($updateSummary.KB)]"
+            }
+            Write-Host ("{0,2}. {1}{2} ({3} MB)" -f $updateSummary.Index, $updateSummary.Title, $kbText, $updateSummary.SizeMB) -ForegroundColor Gray
+        }
+
+        return [pscustomobject]@{
+            Succeeded  = $true
+            Source     = $sourceName
+            Updates    = $summaries
+            ComUpdates = $comUpdates
+            ErrorCode  = $null
+            Error      = $null
+        }
+    }
+    catch {
+        $code = ConvertTo-HexErrorCode -Value $_.Exception.HResult
+        Write-Log -Message "Windows Update scan failed: $code - $($_.Exception.Message)" -Level ERROR
+        Write-ErrorGuidance -Code $code
+        Add-Finding -Severity Error -Area 'Update scan' -Message "The Windows Update Agent scan failed with $code." -Recommendation $_.Exception.Message
+
+        return [pscustomobject]@{
+            Succeeded  = $false
+            Source     = $null
+            Updates    = @()
+            ComUpdates = @()
+            ErrorCode  = $code
+            Error      = $_.Exception.Message
+        }
+    }
+}
+
+function Invoke-WindowsUpdateAudit {
+    param([switch]$RunScan)
+
+    Initialize-Logging
+    $script:Findings = @()
+    Write-Section 'Windows Update audit'
+    Write-Log -Message "$($script:ToolName) v$($script:ToolVersion) started on $env:COMPUTERNAME." -Level INFO
+
+    try {
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem
+        $computerSystem = Get-CimInstance -ClassName Win32_ComputerSystem
+        $systemDrive = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='$($env:SystemDrive)'"
+        $freeGb = [Math]::Round(([double]$systemDrive.FreeSpace / 1073741824), 1)
+        $totalGb = [Math]::Round(([double]$systemDrive.Size / 1073741824), 1)
+
+        if ($freeGb -lt 5) {
+            Add-Finding -Severity Error -Area 'Disk space' -Message "Only $freeGb GB is free on $($env:SystemDrive)." -Recommendation 'Free at least 10 GB before attempting update repair or installation.'
+        }
+        elseif ($freeGb -lt 10) {
+            Add-Finding -Severity Warning -Area 'Disk space' -Message "Only $freeGb GB is free on $($env:SystemDrive)." -Recommendation 'Free additional space before installing cumulative or feature updates.'
+        }
+
+        $pendingReboot = Get-PendingRebootState
+        if ($pendingReboot.Pending) {
+            Add-Finding -Severity Warning -Area 'Servicing' -Message "A restart is pending: $($pendingReboot.Reasons -join ', ')." -Recommendation 'Restart Windows before applying deeper update repairs.'
+        }
+
+        $policy = Get-UpdatePolicyAudit
+        $services = Get-ServiceAudit
+        $proxy = Get-ProxyAudit
+        $connectivity = Get-ConnectivityAudit -Policy $policy
+        $events = Get-RecentUpdateEvents -Days $EventLookbackDays
+        $history = Get-UpdateHistoryAudit
+
+        $timeStatus = @()
+        try { $timeStatus = @(& w32tm.exe /query /status 2>&1) } catch { $timeStatus = @($_.Exception.Message) }
+
+        $domainController = $null
+        if ([bool]$computerSystem.PartOfDomain) {
+            try {
+                $dcOutput = @(& nltest.exe "/dsgetdc:$($computerSystem.Domain)" 2>&1)
+                $domainController = [pscustomobject]@{
+                    Reachable = ($LASTEXITCODE -eq 0)
+                    Output    = ($dcOutput -join [Environment]::NewLine).Trim()
+                }
+                if (-not $domainController.Reachable) {
+                    Add-Finding -Severity Warning -Area 'Domain' -Message "The device is domain joined but a domain controller for $($computerSystem.Domain) was not reachable." -Recommendation 'Connect to the school network or VPN and refresh computer policy before assuming the Windows Update policy is stale.'
+                }
+            }
+            catch {
+                $domainController = [pscustomobject]@{ Reachable = $false; Output = $_.Exception.Message }
+            }
+        }
+
+        $scanSummary = $null
+        if ($RunScan) {
+            $scan = Invoke-UpdateScan -UseMicrosoftUpdate:$IncludeMicrosoftUpdate -Quiet
+            $scanSummary = [pscustomobject]@{
+                Succeeded = $scan.Succeeded
+                Source    = $scan.Source
+                Updates   = $scan.Updates
+                ErrorCode = $scan.ErrorCode
+                Error     = $scan.Error
+            }
+        }
+
+        $audit = [ordered]@{
+            Tool = [ordered]@{
+                Name       = $script:ToolName
+                Version    = $script:ToolVersion
+                AuditUtc   = (Get-Date).ToUniversalTime().ToString('o')
+                LogPath    = $script:LogPath
+            }
+            Computer = [ordered]@{
+                Name          = $env:COMPUTERNAME
+                OS            = $os.Caption
+                Version       = $os.Version
+                Build         = $os.BuildNumber
+                Architecture  = $os.OSArchitecture
+                LastBoot      = $os.LastBootUpTime
+                SystemDrive   = $env:SystemDrive
+                FreeSpaceGB   = $freeGb
+                TotalSpaceGB  = $totalGb
+                PartOfDomain  = [bool]$computerSystem.PartOfDomain
+                Domain        = $computerSystem.Domain
+                CurrentUser   = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+                Administrator = Test-IsAdministrator
+            }
+            PendingReboot   = $pendingReboot
+            UpdatePolicy    = $policy
+            Services        = $services
+            Proxy           = $proxy
+            Connectivity    = $connectivity
+            TimeService     = ($timeStatus -join [Environment]::NewLine).Trim()
+            DomainController = $domainController
+            RecentErrors    = $events
+            UpdateHistory   = $history
+            Scan            = $scanSummary
+            Findings        = $script:Findings
+            CacheBackups    = $script:CacheBackups
+        }
+
+        $script:LastAudit = $audit
+        $audit | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $script:ReportPath -Encoding UTF8
+
+        Write-Host ''
+        Write-Host "Computer:       $env:COMPUTERNAME" -ForegroundColor White
+        Write-Host "Windows:        $($os.Caption) $($os.Version) (build $($os.BuildNumber))" -ForegroundColor White
+        Write-Host "Update source:  $($policy.Source)" -ForegroundColor White
+        if (-not [string]::IsNullOrWhiteSpace($policy.WUServer)) {
+            Write-Host "WSUS server:    $($policy.WUServer)" -ForegroundColor White
+        }
+        Write-Host "Free space:     $freeGb GB" -ForegroundColor White
+        Write-Host "Pending reboot: $($pendingReboot.Pending)" -ForegroundColor White
+        Write-Host "Recent errors:  $($events.Count)" -ForegroundColor White
+
+        if ($script:Findings.Count -gt 0) {
+            Write-Section 'Findings'
+            foreach ($finding in $script:Findings) {
+                $level = 'INFO'
+                if ($finding.Severity -eq 'Warning') { $level = 'WARN' }
+                if ($finding.Severity -eq 'Error') { $level = 'ERROR' }
+                Write-Log -Message "[$($finding.Area)] $($finding.Message)" -Level $level
+                if (-not [string]::IsNullOrWhiteSpace($finding.Recommendation)) {
+                    Write-Log -Message "  Recommendation: $($finding.Recommendation)" -Level DETAIL
+                }
+            }
+        }
+        else {
+            Write-Log -Message 'No obvious configuration or health problem was found during the audit.' -Level SUCCESS
+        }
+
+        Write-Log -Message "Audit report saved: $($script:ReportPath)" -Level SUCCESS
+        return $audit
+    }
+    catch {
+        Write-Log -Message "Audit failed unexpectedly: $($_.Exception.Message)" -Level ERROR
+        throw
+    }
+}
+
+function Stop-UpdateServiceSet {
+    $serviceNames = @('UsoSvc', 'bits', 'wuauserv', 'cryptsvc')
+    foreach ($name in $serviceNames) {
+        try {
+            $service = Get-Service -Name $name -ErrorAction Stop
+            if ($service.Status -ne 'Stopped') {
+                Write-Log -Message "Stopping $name..." -Level DETAIL
+                Stop-Service -Name $name -Force -ErrorAction Stop
+                $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(20))
+            }
+        }
+        catch {
+            if ($name -eq 'UsoSvc') {
+                Write-Log -Message "Could not stop protected/triggered service ${name}: $($_.Exception.Message)" -Level WARN
+            }
+            else {
+                Write-Log -Message "Could not stop ${name}: $($_.Exception.Message)" -Level WARN
+            }
+        }
+    }
+}
+
+function Start-UpdateServiceSet {
+    $serviceNames = @('cryptsvc', 'bits', 'wuauserv')
+    foreach ($name in $serviceNames) {
+        try {
+            $service = Get-Service -Name $name -ErrorAction Stop
+            if ($service.Status -ne 'Running') {
+                Write-Log -Message "Starting $name..." -Level DETAIL
+                Start-Service -Name $name -ErrorAction Stop
+            }
+        }
+        catch {
+            Write-Log -Message "Could not start ${name}: $($_.Exception.Message)" -Level WARN
+        }
+    }
+}
+
+function Move-UpdateCacheToBackup {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        Write-Log -Message "Cache path does not exist and does not need resetting: $Path" -Level DETAIL
+        return $null
+    }
+
+    $backupStamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+    $backup = "$Path.wraynet-$backupStamp.bak"
+    $suffix = 1
+    while (Test-Path -LiteralPath $backup) {
+        $backup = "$Path.wraynet-$backupStamp-$suffix.bak"
+        $suffix++
+    }
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            Move-Item -LiteralPath $Path -Destination $backup -Force -ErrorAction Stop
+            Write-Log -Message "Preserved update cache as: $backup" -Level SUCCESS
+            $script:CacheBackups += $backup
+            return $backup
+        }
+        catch {
+            if ($attempt -eq 3) {
+                Write-Log -Message "Could not rename ${Path}: $($_.Exception.Message)" -Level ERROR
+                throw
+            }
+            Write-Log -Message "Cache path is still locked; retrying ($attempt/3)..." -Level WARN
+            Stop-UpdateServiceSet
+            Start-Sleep -Seconds 3
+        }
+    }
+}
+
+function Invoke-UpdateCacheRepair {
+    if (-not (Ensure-Administrator)) {
+        return $false
+    }
+
+    Write-Section 'Windows Update cache repair'
+    Write-Host 'This operation will:' -ForegroundColor Yellow
+    Write-Host '  - Preserve the current SoftwareDistribution and catroot2 folders as timestamped backups.'
+    Write-Host '  - Make Windows rebuild its update database and security catalogue.'
+    Write-Host '  - Preserve WSUS, Group Policy, proxy and Windows Update configuration.'
+    Write-Host '  - Leave the backup folders in place until you confirm updates work.'
+    Write-Host '  - Rebuild the visible update-history database without uninstalling any updates.'
+    Write-Host ''
+
+    if (-not (Confirm-Action -Prompt 'Reset the Windows Update cache?')) {
+        Write-Log -Message 'Cache repair cancelled. No change was made.' -Level WARN
+        return $false
+    }
+
+    # Capture the actual scan failure before resetting anything. This is slower
+    # than a blind reset, but preserves the evidence needed for repeat faults.
+    Invoke-WindowsUpdateAudit -RunScan:$true | Out-Null
+    Stop-UpdateServiceSet
+
+    try {
+        Move-UpdateCacheToBackup -Path (Join-Path $env:SystemRoot 'SoftwareDistribution') | Out-Null
+        Move-UpdateCacheToBackup -Path (Join-Path $env:SystemRoot 'System32\catroot2') | Out-Null
+    }
+    finally {
+        Start-UpdateServiceSet
+    }
+
+    Write-Log -Message 'Windows Update cache repair completed.' -Level SUCCESS
+    Write-Log -Message 'Testing the rebuilt Windows Update Agent state with a fresh scan...' -Level INFO
+    $postRepairScan = Invoke-UpdateScan -UseMicrosoftUpdate:$IncludeMicrosoftUpdate -Quiet
+    if ($postRepairScan.Succeeded) {
+        Write-Log -Message 'The post-repair update scan succeeded.' -Level SUCCESS
+    }
+    else {
+        Write-Log -Message 'The post-repair scan still failed. Review its error code, then use Deep Repair if the finding is not policy or connectivity related.' -Level ERROR
+    }
+    Write-Log -Message 'A restart is still recommended after rebuilding the update caches.' -Level WARN
+    return $true
+}
+
+function Invoke-ExternalRepairCommand {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string[]]$Arguments
+    )
+
+    Write-Log -Message "Starting $Name. This may take a long time and can appear stationary." -Level INFO
+    & $FilePath @Arguments 2>&1 | ForEach-Object {
+        $line = [string]$_
+        if (-not [string]::IsNullOrWhiteSpace($line)) {
+            Write-Host $line
+            Write-Log -Message "[$Name] $line" -Level DETAIL -NoConsole
+        }
+    }
+    $exitCode = $LASTEXITCODE
+
+    if ($exitCode -eq 0) {
+        Write-Log -Message "$Name completed successfully." -Level SUCCESS
+    }
+    else {
+        $hexCode = ConvertTo-HexErrorCode -Value $exitCode
+        Write-Log -Message "$Name returned exit code $exitCode ($hexCode)." -Level ERROR
+        Write-ErrorGuidance -Code $hexCode
+    }
+
+    return $exitCode
+}
+
+function Invoke-DeepUpdateRepair {
+    if (-not (Ensure-Administrator)) {
+        return
+    }
+
+    Write-Section 'Deep Windows Update repair'
+    Write-Host 'The deep repair will reset the recoverable update caches, run DISM RestoreHealth,' -ForegroundColor Yellow
+    Write-Host 'and then run System File Checker. It does not remove update policy or reset the proxy.' -ForegroundColor Yellow
+    Write-Host 'Depending on the device, this can take 30 minutes or longer.' -ForegroundColor Yellow
+    Write-Host ''
+
+    if (-not (Confirm-Action -Prompt 'Run the deep repair sequence?')) {
+        Write-Log -Message 'Deep repair cancelled. No change was made.' -Level WARN
+        return
+    }
+
+    # Preserve the pre-repair scan error in the report before changing state.
+    Invoke-WindowsUpdateAudit -RunScan:$true | Out-Null
+    Stop-UpdateServiceSet
+    try {
+        Move-UpdateCacheToBackup -Path (Join-Path $env:SystemRoot 'SoftwareDistribution') | Out-Null
+        Move-UpdateCacheToBackup -Path (Join-Path $env:SystemRoot 'System32\catroot2') | Out-Null
+    }
+    finally {
+        Start-UpdateServiceSet
+    }
+
+    $dismExit = Invoke-ExternalRepairCommand -Name 'DISM RestoreHealth' -FilePath 'dism.exe' -Arguments @('/Online', '/Cleanup-Image', '/RestoreHealth')
+    $sfcExit = Invoke-ExternalRepairCommand -Name 'System File Checker' -FilePath 'sfc.exe' -Arguments @('/scannow')
+
+    if ($dismExit -eq 0 -and $sfcExit -eq 0) {
+        Write-Log -Message 'The deep repair sequence completed without a command-level error.' -Level SUCCESS
+    }
+    else {
+        Write-Log -Message 'One or more deep-repair stages reported an error. Review the log before repeating the repair.' -Level ERROR
+    }
+
+    Write-Log -Message 'Restart Windows before running the next update scan.' -Level WARN
+    if ($AutoReboot) {
+        Write-Log -Message 'AutoReboot was specified. Windows will restart in 30 seconds.' -Level WARN
+        shutdown.exe /r /t 30 /c "Windows Update repair completed. The computer must restart." | Out-Null
+    }
+}
+
+function Install-AvailableUpdates {
+    if (-not (Ensure-Administrator)) {
+        return
+    }
+
+    Write-Section 'Install available updates'
+    $scan = Invoke-UpdateScan -UseMicrosoftUpdate:$IncludeMicrosoftUpdate
+    if (-not $scan.Succeeded) {
+        Write-Log -Message 'Installation cannot continue because the update scan failed.' -Level ERROR
+        return
+    }
+    if ($scan.ComUpdates.Count -eq 0) {
+        Write-Log -Message 'No applicable software updates were found.' -Level SUCCESS
+        return
+    }
+
+    if (-not $AcceptAll) {
+        if (-not (Confirm-Action -Prompt "Download and install all $($scan.ComUpdates.Count) listed software updates?")) {
+            Write-Log -Message 'Update installation cancelled.' -Level WARN
+            return
+        }
+    }
+
+    try {
+        $session = New-Object -ComObject 'Microsoft.Update.Session'
+        $session.ClientApplicationID = "$($script:ToolName) $($script:ToolVersion)"
+        $downloadCollection = New-Object -ComObject 'Microsoft.Update.UpdateColl'
+
+        foreach ($update in $scan.ComUpdates) {
+            if (-not $update.EulaAccepted) {
+                $update.AcceptEula()
+            }
+            if ($update.InstallationBehavior.CanRequestUserInput) {
+                Write-Log -Message "Skipping an update that can require user input: $($update.Title)" -Level WARN
+                continue
+            }
+            [void]$downloadCollection.Add($update)
+        }
+
+        if ($downloadCollection.Count -eq 0) {
+            Write-Log -Message 'No updates remained eligible for unattended download.' -Level WARN
+            return
+        }
+
+        Write-Log -Message "Downloading $($downloadCollection.Count) update(s)..." -Level INFO
+        $downloader = $session.CreateUpdateDownloader()
+        $downloader.Updates = $downloadCollection
+        $downloadResult = $downloader.Download()
+
+        $installCollection = New-Object -ComObject 'Microsoft.Update.UpdateColl'
+        for ($index = 0; $index -lt $downloadCollection.Count; $index++) {
+            $update = $downloadCollection.Item($index)
+            if ($update.IsDownloaded) {
+                [void]$installCollection.Add($update)
+            }
+            else {
+                $itemResult = $downloadResult.GetUpdateResult($index)
+                $code = ConvertTo-HexErrorCode -Value $itemResult.HResult
+                Write-Log -Message "Download failed: $($update.Title) - $code" -Level ERROR
+                Write-ErrorGuidance -Code $code
+            }
+        }
+
+        if ($installCollection.Count -eq 0) {
+            Write-Log -Message 'No updates downloaded successfully, so nothing can be installed.' -Level ERROR
+            return
+        }
+
+        Write-Log -Message "Installing $($installCollection.Count) downloaded update(s)..." -Level INFO
+        $installer = $session.CreateUpdateInstaller()
+        $installer.Updates = $installCollection
+        $installationResult = $installer.Install()
+
+        for ($index = 0; $index -lt $installCollection.Count; $index++) {
+            $update = $installCollection.Item($index)
+            $itemResult = $installationResult.GetUpdateResult($index)
+            $code = ConvertTo-HexErrorCode -Value $itemResult.HResult
+            $resultText = switch ([int]$itemResult.ResultCode) {
+                2 { 'Succeeded' }
+                3 { 'Succeeded with errors' }
+                4 { 'Failed' }
+                5 { 'Aborted' }
+                default { "Result $($itemResult.ResultCode)" }
+            }
+
+            if ($itemResult.ResultCode -eq 2) {
+                Write-Log -Message "$resultText`: $($update.Title)" -Level SUCCESS
+            }
+            else {
+                Write-Log -Message "$resultText`: $($update.Title) - $code" -Level ERROR
+                Write-ErrorGuidance -Code $code
+            }
+        }
+
+        if ($installationResult.RebootRequired) {
+            Write-Log -Message 'Windows reports that a restart is required to finish installing updates.' -Level WARN
+            if ($AutoReboot) {
+                Write-Log -Message 'AutoReboot was specified. Windows will restart in 30 seconds.' -Level WARN
+                shutdown.exe /r /t 30 /c "Windows Update installation completed. The computer must restart." | Out-Null
+            }
+        }
+        else {
+            Write-Log -Message 'Windows does not currently report that a restart is required.' -Level SUCCESS
+        }
+    }
+    catch {
+        $code = ConvertTo-HexErrorCode -Value $_.Exception.HResult
+        Write-Log -Message "Update installation failed: $code - $($_.Exception.Message)" -Level ERROR
+        Write-ErrorGuidance -Code $code
+    }
+}
+
+function Export-UpdateDiagnostics {
+    if (-not (Ensure-Administrator)) {
+        return
+    }
+
+    Write-Section 'Export Windows Update diagnostics'
+    $audit = Invoke-WindowsUpdateAudit -RunScan:$true
+    $bundleFolder = Join-Path $script:LogDirectory "WindowsUpdateDiagnostics-$env:COMPUTERNAME-$($script:SessionStamp)"
+    New-Item -Path $bundleFolder -ItemType Directory -Force | Out-Null
+
+    Copy-Item -LiteralPath $script:LogPath -Destination $bundleFolder -Force
+    Copy-Item -LiteralPath $script:ReportPath -Destination $bundleFolder -Force
+
+    try {
+        & gpresult.exe /scope computer /v 2>&1 | Out-File -LiteralPath (Join-Path $bundleFolder 'gpresult-computer.txt') -Encoding UTF8
+    }
+    catch {
+        Write-Log -Message "Could not collect gpresult: $($_.Exception.Message)" -Level WARN
+    }
+
+    try {
+        & wevtutil.exe epl 'Microsoft-Windows-WindowsUpdateClient/Operational' (Join-Path $bundleFolder 'WindowsUpdateClient-Operational.evtx') /ow:true 2>&1 | Out-Null
+    }
+    catch {
+        Write-Log -Message "Could not export the Windows Update event log: $($_.Exception.Message)" -Level WARN
+    }
+
+    try {
+        if (Get-Command Get-WindowsUpdateLog -ErrorAction SilentlyContinue) {
+            Get-WindowsUpdateLog -LogPath (Join-Path $bundleFolder 'WindowsUpdate.log') -ErrorAction Stop | Out-Null
+        }
+    }
+    catch {
+        Write-Log -Message "Could not generate WindowsUpdate.log: $($_.Exception.Message)" -Level WARN
+    }
+
+    try {
+        $cbsLog = Join-Path $env:SystemRoot 'Logs\CBS\CBS.log'
+        if (Test-Path -LiteralPath $cbsLog) {
+            Get-Content -LiteralPath $cbsLog -Tail 5000 -ErrorAction Stop | Set-Content -LiteralPath (Join-Path $bundleFolder 'CBS-last-5000-lines.log') -Encoding UTF8
+        }
+    }
+    catch {
+        Write-Log -Message "Could not collect the CBS log tail: $($_.Exception.Message)" -Level WARN
+    }
+
+    try {
+        @(& dism.exe /Online /Cleanup-Image /CheckHealth 2>&1) | Set-Content -LiteralPath (Join-Path $bundleFolder 'DISM-CheckHealth.txt') -Encoding UTF8
+    }
+    catch {
+        Write-Log -Message "Could not run DISM CheckHealth: $($_.Exception.Message)" -Level WARN
+    }
+
+    $zipPath = "$bundleFolder.zip"
+    Compress-Archive -Path (Join-Path $bundleFolder '*') -DestinationPath $zipPath -CompressionLevel Optimal -Force
+    Write-Log -Message "Diagnostic bundle saved: $zipPath" -Level SUCCESS
+    return $zipPath
+}
+
+function Reset-WinHttpProxyExplicitly {
+    if (-not (Ensure-Administrator)) {
+        return
+    }
+
+    Write-Section 'Reset WinHTTP proxy'
+    $proxy = Get-ProxyAudit
+    Write-Host $proxy.WinHttp
+    Write-Host ''
+    Write-Host 'This can break updates on networks that intentionally require an authenticated or explicit proxy.' -ForegroundColor Red
+    Write-Host 'It does not change the signed-in user proxy configuration.' -ForegroundColor Yellow
+    Write-Host ''
+
+    if (-not (Confirm-Action -Prompt 'Reset the system WinHTTP proxy to direct access?' -RequiredText 'RESET')) {
+        Write-Log -Message 'WinHTTP proxy reset cancelled. No change was made.' -Level WARN
+        return
+    }
+
+    & netsh.exe winhttp reset proxy 2>&1 | ForEach-Object { Write-Log -Message ([string]$_) -Level DETAIL }
+    if ($LASTEXITCODE -eq 0) {
+        Write-Log -Message 'The WinHTTP proxy was reset to direct access.' -Level SUCCESS
+    }
+    else {
+        Write-Log -Message "netsh returned exit code $LASTEXITCODE while resetting the WinHTTP proxy." -Level ERROR
+    }
+}
+
+function Show-Menu {
+    do {
+        Clear-Host
+        Write-Host "$($script:ToolName) v$($script:ToolVersion)" -ForegroundColor Cyan
+        Write-Host 'Diagnose first, then repair only the layer that is actually failing.' -ForegroundColor Gray
+        Write-Host ''
+        Write-Host '[1] Audit configuration and recent failures'
+        Write-Host '[2] Scan for available updates'
+        Write-Host '[3] Repair update cache and catalogue'
+        Write-Host '[4] Deep repair: cache + DISM + SFC'
+        Write-Host '[5] Install available software updates'
+        Write-Host '[6] Export a diagnostic ZIP'
+        Write-Host '[7] Reset WinHTTP proxy (separate high-impact action)'
+        Write-Host '[Q] Quit'
+        Write-Host ''
+
+        $choice = (Read-Host 'Choose an option').Trim().ToUpperInvariant()
+        try {
+            switch ($choice) {
+                '1' { Invoke-WindowsUpdateAudit -RunScan:$true | Out-Null }
+                '2' { Invoke-UpdateScan -UseMicrosoftUpdate:$IncludeMicrosoftUpdate | Out-Null }
+                '3' { Invoke-UpdateCacheRepair | Out-Null }
+                '4' { Invoke-DeepUpdateRepair }
+                '5' { Install-AvailableUpdates }
+                '6' { Export-UpdateDiagnostics | Out-Null }
+                '7' { Reset-WinHttpProxyExplicitly }
+                'Q' { return }
+                default { Write-Host 'Unknown selection.' -ForegroundColor Yellow }
+            }
+        }
+        catch {
+            Write-Log -Message "Operation failed: $($_.Exception.Message)" -Level ERROR
+        }
+
+        if ($choice -ne 'Q') {
+            Write-Host ''
+            [void](Read-Host 'Press Enter to return to the menu')
+        }
+    } while ($true)
+}
+
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    Initialize-Logging
+
+    switch ($Mode) {
+        'Menu'       { Show-Menu }
+        'Audit'      { Invoke-WindowsUpdateAudit -RunScan:$true | Out-Null }
+        'Scan'       { Invoke-UpdateScan -UseMicrosoftUpdate:$IncludeMicrosoftUpdate | Out-Null }
+        'Repair'     { Invoke-UpdateCacheRepair | Out-Null }
+        'DeepRepair' { Invoke-DeepUpdateRepair }
+        'Install'    { Install-AvailableUpdates }
+        'ExportLogs' { Export-UpdateDiagnostics | Out-Null }
+        'ResetProxy' { Reset-WinHttpProxyExplicitly }
+    }
+}
+catch {
+    try {
+        Write-Log -Message "Fatal error: $($_.Exception.Message)" -Level ERROR
+        Write-Log -Message "Log saved: $script:LogPath" -Level INFO
+    }
+    catch {
+        Write-Host "Fatal error: $($_.Exception.Message)" -ForegroundColor Red
+    }
+    throw
+}
+finally {
+    if (-not [string]::IsNullOrWhiteSpace($script:LogPath)) {
+        Write-Host ''
+        Write-Host "Session log: $script:LogPath" -ForegroundColor DarkGray
+    }
+}
